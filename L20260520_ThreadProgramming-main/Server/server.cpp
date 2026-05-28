@@ -84,9 +84,9 @@ void ProcessPacket(SOCKET ProcessSocket, const char* InBuffer, const Header& InH
 		InSession.Shape = 65 + (rand() % 26);
 
 		//아예 랜덤 색상 부여하기-----
-		InSession.R = rand() % 201 + 55;
-		InSession.G = rand() % 201 + 55;
-		InSession.B = rand() % 201 + 55;
+		InSession.R = rand() % 255;
+		InSession.G = rand() % 255;
+		InSession.B = rand() % 255;
 		//------------------------------
 
 		MySessionManager.Add(InSession);

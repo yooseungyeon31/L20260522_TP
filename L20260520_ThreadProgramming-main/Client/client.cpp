@@ -10,9 +10,11 @@
 #include <process.h>
 #include <conio.h>
 #include <mutex>
+#include <queue>
 #include "SDL.h"
 
 std::mutex SessionMutex;
+
 
 
 
@@ -50,7 +52,7 @@ void Render()
 	if (!GRenderer) return; //Grender가 아니면 리턴
 
 	//화면 지우기
-	SDL_SetRenderDrawColor(GRenderer, 0, 0, 0, 255); //검은색으로 
+	SDL_SetRenderDrawColor(GRenderer, 0, 0, 0, 0); //검은색으로 
 	SDL_RenderClear(GRenderer);
 
 	std::lock_guard<std::mutex> Lock(SessionMutex);
@@ -59,7 +61,7 @@ void Render()
 	for (auto Player : MySessionManager.SessionList)
 	{
 		//장부에 저장된 고유 랜덤 생상 가져옴
-		SDL_SetRenderDrawColor(GRenderer, Player.R, Player.G, Player.B, 255);
+		SDL_SetRenderDrawColor(GRenderer, Player.R, Player.G, Player.B, 0);
 
 		//SDL창에 그릴 박스과 위치 크기 계산
 		SDL_Rect PlayerRect;
@@ -78,16 +80,16 @@ void Render()
 
 
 	// 콘솔에 글자로 출력하기---------------------
-	//system("cls");
+	system("cls");
 
-	//for (auto Player : MySessionManager.SessionList)
-	//{
-	//	COORD Where;
-	//	Where.X = Player.X;
-	//	Where.Y = Player.Y;
-	//	SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), Where);
-	//	std::cout << (char)Player.Shape << endl;
-	//}
+	for (auto Player : MySessionManager.SessionList)
+	{
+		COORD Where;
+		Where.X = Player.X;
+		Where.Y = Player.Y;
+		SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), Where);
+		std::cout << (char)Player.Shape << endl;
+	}
 	//-------------------------------------------
 }
 
@@ -122,8 +124,13 @@ void ProcessPacket(SOCKET ProcessSocket, const char* InBuffer, const Header& InH
 		InSession.G = rand() % 201 + 55;
 		InSession.B = rand() % 201 + 55;
 
-		MySessionManager.Add(InSession);
-
+		//InSession.R = SpawnData.R;
+		//InSession.G = SpawnData.G;
+		//InSession.B = SpawnData.B;
+		{
+			std::lock_guard<std::mutex> Lock(SessionMutex);
+			MySessionManager.Add(InSession);
+		}
 	}
 	break;
 	case EPacketType::S2C_Move:
@@ -146,9 +153,11 @@ void ProcessPacket(SOCKET ProcessSocket, const char* InBuffer, const Header& InH
 		Session* FindSession = MySessionManager.GetSession(DestroyPacket.ClientSocket);
 
 		//std::cout << "Quit : " << FindSession->ClientSocket << endl;
+		{
+			std::lock_guard<std::mutex> Lock(SessionMutex);
 
-		MySessionManager.Delete(*FindSession);
-		
+			MySessionManager.Delete(*FindSession);
+		}
 
 	}
 	break;
@@ -316,6 +325,7 @@ int SDL_main(int Argc, char* Argv[])
 				bQuit = true;
 			}
 		}
+
 
 		Render();
 		Sleep(10); // CPU 과점유 방지

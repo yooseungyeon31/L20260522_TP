@@ -16,7 +16,7 @@ struct Session
 	{
 		return this->ClientSocket == RHS.ClientSocket;
 	}
-
+	
 	//고유학 색상 저장할 공간
 	unsigned char R;
 	unsigned char G;

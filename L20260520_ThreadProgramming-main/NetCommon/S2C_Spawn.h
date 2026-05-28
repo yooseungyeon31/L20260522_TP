@@ -8,6 +8,9 @@ public:
 	int X;
 	int Y;
 	char Shape = ' ';
+	unsigned char R;
+	unsigned char G;
+	unsigned char B;
 
 	// Inherited via IPacket
 	void Parse(std::string InString) override;
