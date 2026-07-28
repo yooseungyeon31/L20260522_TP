@@ -9,14 +9,9 @@
 #include <iostream>
 #include <process.h>
 #include <conio.h>
+#include "SDL.h"
 #include <mutex>
 #include <queue>
-#include "SDL.h"
-
-std::mutex SessionMutex;
-
-
-
 
 #pragma comment(lib, "ws2_32")
 #pragma comment(lib, "NetCommon")
@@ -32,139 +27,240 @@ char RecvBuffer[1024] = { 0, };
 bool IsRecvThreadRunning = true;
 bool IsSendThreadRunning = true;
 
-//SDL관련 전역변수 추가 (내가)---
-const int GRID_SIZE = 32; //박스 크기
-SDL_Window* GWindow = nullptr;
-SDL_Renderer* GRenderer = nullptr;
-
-int GKeyCode = 0;
-bool GIsMoved = false;
-
-
-//--------------------------------
-
 //ActorList
 SessionManager MySessionManager;
 SOCKET MyClientID;
 
+SDL_Window* MyWindow;
+SDL_Renderer* MyRenderer;
+
+
+std::mutex SessionLock;
+std::mutex KeyBufferLock;
+
+
+void Render();
+void ProcessPacket(SOCKET ProcessSocket, const char* InBuffer, const Header& InHeader);
+unsigned WINAPI RecvThread(void* Argument);
+unsigned WINAPI SendThread(void* Argument);
+
+//queue
+std::queue<int> KeyBuffer;
+//KeyBuffer -> PacketBuffer
+
+int SDL_main(int Argc, char* Argv[])
+{
+	//Object 동기화(Lock, Lockfree)
+	//GameThread(Render)
+	//NetworkThread
+
+	std::cout << "client " << endl;
+
+	WSAData wsaData;
+
+	WSAStartup(MAKEWORD(2, 2), &wsaData);
+
+	SDL_Init(SDL_INIT_EVERYTHING);
+	MyWindow = SDL_CreateWindow("SDL", 100, 100, 640, 480, SDL_WINDOW_OPENGL);
+	MyRenderer = SDL_CreateRenderer(MyWindow, -1, SDL_RENDERER_ACCELERATED || SDL_RENDERER_PRESENTVSYNC || SDL_RENDERER_TARGETTEXTURE);
+
+
+	SOCKET ServerSocket = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
+
+	SOCKADDR_IN ServerSockAddr;
+	memset(&ServerSockAddr, 0, sizeof(ServerSockAddr));
+	ServerSockAddr.sin_family = AF_INET;
+	ServerSockAddr.sin_addr.s_addr = inet_addr("192.168.0.95");
+	ServerSockAddr.sin_port = htons(35000);
+
+	connect(ServerSocket, (SOCKADDR*)&ServerSockAddr, sizeof(ServerSockAddr));
+
+	std::cout << "client connect" << endl;
+
+	//memory(Data) -> ByteArray(char []) -> Serialize(flatbuffer)
+	flatbuffers::FlatBufferBuilder SendBuilder;
+	auto C2S_LoginData = UserPacket::CreateC2S_Login(
+		SendBuilder,
+		SendBuilder.CreateString("junios"),
+		SendBuilder.CreateString("1as3f356dsd6gyhg")
+	);
+
+	auto UserPacketData = UserPacket::CreatePacketData(
+		SendBuilder,
+		UserPacket::PacketType_C2S_Login,
+		C2S_LoginData.Union()
+	);
+
+	SendBuilder.Finish(UserPacketData);
+
+	SendAll(ServerSocket, SendBuilder);
+
+	HANDLE ThreadHandles[2] = { 0, };
+
+	ThreadHandles[0] = (HANDLE)_beginthreadex(0, 0, RecvThread, &ServerSocket, 0, 0);
+	ThreadHandles[1] = (HANDLE)_beginthreadex(0, 0, SendThread, &ServerSocket, 0, 0);
+
+
+	const Uint8* KeyState = SDL_GetKeyboardState(NULL);
+
+	while (true)
+	{
+		SDL_Event MyEvent;
+		SDL_PollEvent(&MyEvent);
+		if (MyEvent.type == SDL_QUIT)
+		{
+			IsRecvThreadRunning = false;
+			IsSendThreadRunning = false;
+			break;
+		}
+		else if (MyEvent.type == SDL_KEYDOWN)
+		{
+			if (KeyState[SDL_SCANCODE_ESCAPE])
+			{
+				IsRecvThreadRunning = false;
+				IsSendThreadRunning = false;
+				break;
+			}
+			int KeyCode = 0;
+			if (KeyState[SDL_SCANCODE_W])
+			{
+				lock_guard<std::mutex> KeyLock(KeyBufferLock);
+				KeyBuffer.push('W');
+			}
+			if (KeyState[SDL_SCANCODE_S])
+			{
+				lock_guard<std::mutex> KeyLock(KeyBufferLock);
+				KeyBuffer.push('S');
+			}
+			if (KeyState[SDL_SCANCODE_A])
+			{
+				lock_guard<std::mutex> KeyLock(KeyBufferLock);
+				KeyBuffer.push('A');
+			}
+			if (KeyState[SDL_SCANCODE_D])
+			{
+				lock_guard<std::mutex> KeyLock(KeyBufferLock);
+				KeyBuffer.push('D');
+			}
+		}
+
+		Render();
+	}
+
+	//blocking
+	WaitForMultipleObjects(2, ThreadHandles, FALSE, INFINITE);
+
+	closesocket(ServerSocket);
+
+	cout << "End Thread" << endl;
+
+	//TerminateThread(ThreadHandles[0], 0);
+	//TerminateThread(ThreadHandles[1], 0);
+	IsSendThreadRunning = false;
+	IsRecvThreadRunning = false;
+
+
+	CloseHandle(ThreadHandles[0]);
+	CloseHandle(ThreadHandles[1]);
+
+	WSACleanup();
+
+	SDL_DestroyWindow(MyWindow);
+	SDL_Quit();
+
+	return 0;
+}
+
+
 void Render()
 {
-	if (!GRenderer) return; //Grender가 아니면 리턴
+	//system("cls");
 
-	//화면 지우기
-	SDL_SetRenderDrawColor(GRenderer, 0, 0, 0, 0); //검은색으로 
-	SDL_RenderClear(GRenderer);
+	//for (auto Player : MySessionManager.SessionList)
+	//{
+	//	COORD Where;
+	//	Where.X = Player.X;
+	//	Where.Y = Player.Y;
+	//	SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), Where);
+	//	std::cout << (char)Player.Shape << endl;
+	//}
 
-	std::lock_guard<std::mutex> Lock(SessionMutex);
 
-	//현재 접속 중인 플레이어 박스 그리기
-	for (auto Player : MySessionManager.SessionList)
+	SDL_SetRenderDrawColor(MyRenderer, 0, 0, 0, 0);
+	SDL_RenderClear(MyRenderer);
+
 	{
-		//장부에 저장된 고유 랜덤 생상 가져옴
-		SDL_SetRenderDrawColor(GRenderer, Player.R, Player.G, Player.B, 0);
-
-		//SDL창에 그릴 박스과 위치 크기 계산
-		SDL_Rect PlayerRect;
-		PlayerRect.x = Player.X * GRID_SIZE;
-		PlayerRect.y = Player.Y * GRID_SIZE;
-		PlayerRect.w = GRID_SIZE - 2;
-		PlayerRect.h = GRID_SIZE - 2;
-
-
-		SDL_RenderFillRect(GRenderer, &PlayerRect);
-
+		lock_guard<std::mutex> lock(SessionLock);
+		//SessionLock.lock();
+		for (auto Player : MySessionManager.SessionList)
+		{
+			SDL_SetRenderDrawColor(MyRenderer, Player.R, Player.G, Player.B, 0);
+			SDL_Rect MyRect = { Player.X, Player.Y, 30, 30 };
+			SDL_RenderFillRect(MyRenderer, &MyRect);
+		}
+		//SessionLock.unlock();
 	}
-	
-	//그릴도화지를 모니터 화면에 물리적으로 갱신
-	SDL_RenderPresent(GRenderer);
 
 
-	// 콘솔에 글자로 출력하기---------------------
-	system("cls");
+	SDL_RenderPresent(MyRenderer);
 
-	for (auto Player : MySessionManager.SessionList)
-	{
-		COORD Where;
-		Where.X = Player.X;
-		Where.Y = Player.Y;
-		SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), Where);
-		std::cout << (char)Player.Shape << endl;
-	}
-	//-------------------------------------------
 }
 
-
-void ProcessPacket(SOCKET ProcessSocket, const char* InBuffer, const Header& InHeader)
+void ProcessPacket(SOCKET ProcessSocket, const char* InBuffer)
 {
+	auto UserPacketData = UserPacket::GetPacketData(InBuffer);
 
-	std::lock_guard<std::mutex> Lock(SessionMutex);
-	switch ((EPacketType)InHeader.PacketType)
+
+	switch (UserPacketData->data_type())
 	{
-	case EPacketType::S2C_Login:
+	case UserPacket::PacketType_S2C_Login:
 	{
-		S2C_Login LoginPacket;
-		LoginPacket.Parse(InBuffer);
-		//std::cout << LoginPacket.ToString() << endl;
-		MyClientID = LoginPacket.ClientSocketID;
+		MyClientID = UserPacketData->data_as_S2C_Login()->client_socket_id();
 	}
 	break;
-	case EPacketType::S2C_Spawn:
+	case UserPacket::PacketType_S2C_Spawn:
 	{
-		S2C_Spawn SpawnData;
-		SpawnData.Parse(InBuffer);
-		//std::cout << SpawnData.ToString() << endl;
-
 		Session InSession;
-		InSession.ClientSocket = SpawnData.ClientSocket;
-		InSession.Shape = SpawnData.Shape;
-		InSession.X = SpawnData.X;
-		InSession.Y = SpawnData.Y;
+		auto SpawnData = UserPacketData->data_as_S2C_Spawn();
+		InSession.ClientSocket = SpawnData->client_socket_id();
+		InSession.Shape = SpawnData->shape();
+		InSession.X = SpawnData->position()->x();
+		InSession.Y = SpawnData->position()->y();
+		InSession.R = SpawnData->color()->r();
+		InSession.G = SpawnData->color()->g();
+		InSession.B = SpawnData->color()->b();
 
-		InSession.R = rand() % 201 + 55;
-		InSession.G = rand() % 201 + 55;
-		InSession.B = rand() % 201 + 55;
-
-		//InSession.R = SpawnData.R;
-		//InSession.G = SpawnData.G;
-		//InSession.B = SpawnData.B;
 		{
-			std::lock_guard<std::mutex> Lock(SessionMutex);
+			lock_guard<std::mutex> lock(SessionLock);
 			MySessionManager.Add(InSession);
 		}
+		//		Render();
 	}
 	break;
-	case EPacketType::S2C_Move:
+	case UserPacket::PacketType_S2C_Move:
 	{
-		S2C_Move MoveData;
-		MoveData.Parse(InBuffer);
-		Session* FindSession = MySessionManager.GetSession(MoveData.ClientSocket);
-		FindSession->X = MoveData.X;
-		FindSession->Y = MoveData.Y;
+		auto MoveData = UserPacketData->data_as_S2C_Spawn();
 
-		//std::cout << MoveData.ToString() << endl;
-		
+		Session* FindSession = MySessionManager.GetSession(MoveData->client_socket_id());
+		FindSession->X = MoveData->position()->x();
+		FindSession->Y = MoveData->position()->y();
 	}
 	break;
-	case EPacketType::S2C_Destroy:
+	case UserPacket::PacketType_S2C_Destroy:
 	{
-		S2C_Destroy DestroyPacket;
-		DestroyPacket.Parse(InBuffer);
+		auto DestroyPacket = UserPacketData->data_as_S2C_Destroy();
 
-		Session* FindSession = MySessionManager.GetSession(DestroyPacket.ClientSocket);
-
-		//std::cout << "Quit : " << FindSession->ClientSocket << endl;
+		Session* FindSession = MySessionManager.GetSession(DestroyPacket->client_socket_id());
 		{
-			std::lock_guard<std::mutex> Lock(SessionMutex);
-
+			lock_guard<std::mutex> lock(SessionLock);
 			MySessionManager.Delete(*FindSession);
 		}
-
 	}
 	break;
 	}
-
-
 }
+
+
 
 unsigned WINAPI RecvThread(void* Argument)
 {
@@ -172,29 +268,14 @@ unsigned WINAPI RecvThread(void* Argument)
 
 	while (IsRecvThreadRunning)
 	{
-		unsigned short PacketSize = 0;
-
-		//header
-		Header DataHeader;
-		int RecvBytes = RecvAll(ServerSocket, (char*)&DataHeader, HeaderSize);
+		int RecvBytes = RecvAll(ServerSocket, RecvBuffer);
 		if (RecvBytes <= 0)
 		{
-			std::cout << "header recv fail " << endl;
+			std::cout << "recv fail " << endl;
 			break;
 		}
 
-		DataHeader.NetworkToHost();
-
-		memset(RecvBuffer, 0, sizeof(RecvBuffer));
-		//data JSON
-		RecvBytes = RecvAll(ServerSocket, RecvBuffer, DataHeader.PacketSize);
-		if (RecvBytes <= 0)
-		{
-			std::cout << "Data recv fail " << endl;
-			break;
-		}
-
-		ProcessPacket(ServerSocket, RecvBuffer, DataHeader);
+		ProcessPacket(ServerSocket, RecvBuffer);
 	}
 
 
@@ -208,151 +289,36 @@ unsigned WINAPI SendThread(void* Argument)
 
 	while (IsSendThreadRunning)
 	{
-		int KeyCode = _getch();
-
-		if (!(KeyCode == 'w' ||
-			KeyCode == 'W' ||
-			KeyCode == 'a' ||
-			KeyCode == 'A' ||
-			KeyCode == 's' ||
-			KeyCode == 'S' ||
-			KeyCode == 'd' ||
-			KeyCode == 'D'))
+		if (KeyBuffer.empty())
 		{
+			YieldProcessor();
+			//Sleep(0);
 			continue;
+
 		}
+		flatbuffers::FlatBufferBuilder SendBuilder;
 
-
-		C2S_Move MoveData;
-		MoveData.ClientSocket = MyClientID;
-		MoveData.Direction = KeyCode;
-
-
-		//header
-		Header DataHeader;
-		DataHeader.MakeHeader((int)(MoveData.ToString().length()), EPacketType::C2S_Move);
-		int SentBytes = SendAll(ServerSocket, (char*)&DataHeader, HeaderSize);
-		if (SentBytes <= 0)
+		flatbuffers::Offset<UserPacket::C2S_Move> C2S_MoveData;
 		{
-			std::cout << "header send fail." << endl;
+			lock_guard<std::mutex> KeyLock(KeyBufferLock);
+			C2S_MoveData = UserPacket::CreateC2S_Move(
+				SendBuilder,
+				(uint16_t)MyClientID,
+				KeyBuffer.front()
+			);
+			KeyBuffer.pop();
 		}
 
-		//Data
-		SentBytes = SendAll(ServerSocket, MoveData.ToString().c_str(), (int)(MoveData.ToString().length()));
-		if (SentBytes <= 0)
-		{
-			std::cout << "Data send fail." << endl;
-		}
+		auto UserPacketData = UserPacket::CreatePacketData(
+			SendBuilder,
+			UserPacket::PacketType_C2S_Move,
+			C2S_MoveData.Union()
+		);
 
+		SendBuilder.Finish(UserPacketData);
 
+		SendAll(ServerSocket, SendBuilder);
 	}
 
 	return 0;
-}
-
-int SDL_main(int Argc, char* Argv[])
-{
-	std::cout << "client " << endl;
-	//----------------------
-	SDL_Init(SDL_INIT_VIDEO);
-
-	GWindow = SDL_CreateWindow("SDL", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-		800,600, SDL_WINDOW_SHOWN);
-
-	GRenderer = SDL_CreateRenderer(GWindow, -1, SDL_RENDERER_ACCELERATED);
-
-	Render();
-
-	//------------------------
-
-	WSAData wsaData;
-
-	WSAStartup(MAKEWORD(2, 2), &wsaData);
-
-	SOCKET ServerSocket = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
-
-	SOCKADDR_IN ServerSockAddr;
-	memset(&ServerSockAddr, 0, sizeof(ServerSockAddr));
-	ServerSockAddr.sin_family = AF_INET;
-	//ServerSockAddr.sin_addr.s_addr = inet_addr("192.168.0.95");
-	ServerSockAddr.sin_addr.s_addr = inet_addr("127.0.0.1");
-	ServerSockAddr.sin_port = htons(35000);
-
-	connect(ServerSocket, (SOCKADDR*)&ServerSockAddr, sizeof(ServerSockAddr));
-
-	std::cout << "client connect" << endl;
-
-	C2S_Login LoginData;
-	LoginData.UserID = "junios";
-	LoginData.HashKey = "1as3f356dsd6gyhg";
-
-	Header LoginHeader;
-	LoginHeader.MakeHeader(static_cast<unsigned short>(LoginData.ToString().length()), EPacketType::C2S_Login);
-
-	//Login 요청
-	if (SendAll(ServerSocket, (char*)&LoginHeader, HeaderSize) <= 0)
-	{
-		std::cout << "login header Error" << endl;
-	}
-
-	if (SendAll(ServerSocket, LoginData.ToString().c_str(), (int)LoginData.ToString().length()) <= 0)
-	{
-		std::cout << "login data Error" << endl;
-	}
-
-	HANDLE ThreadHandles[2] = { 0, };
-
-	//nonblocking, asynchrous
-	ThreadHandles[0] = (HANDLE)_beginthreadex(0, 0, RecvThread, &ServerSocket, /*CREATE_SUSPENDED*/0, 0);
-	ThreadHandles[1] = (HANDLE)_beginthreadex(0, 0, SendThread, &ServerSocket, /*CREATE_SUSPENDED*/0, 0);
-	//ResumeThread(ThreadHandles[0]);
-	//ResumeThread(ThreadHandles[1]);
-	//SuspendThread(ThreadHandles[0]);
-	//SuspendThread(ThreadHandles[1]);
-
-
-
-
-	//------------------------
-	bool bQuit = false;
-	SDL_Event e;
-	while (!bQuit)
-	{
-		while (SDL_PollEvent(&e) != 0)
-		{
-			if (e.type == SDL_QUIT) // 창 닫기 버튼을 누르면 종료
-			{
-				bQuit = true;
-			}
-		}
-
-
-		Render();
-		Sleep(10); // CPU 과점유 방지
-	}
-
-	//--------------------------
-	//TerminateThread(ThreadHandles[0], 0);
-	//TerminateThread(ThreadHandles[1], 0);
-	IsSendThreadRunning = false;
-	IsRecvThreadRunning = false;
-	//blocking
-	WaitForMultipleObjects(2, ThreadHandles, FALSE, INFINITE);
-
-	closesocket(ServerSocket);
-
-	cout << "End Thread" << endl;
-
-	CloseHandle(ThreadHandles[0]);
-	CloseHandle(ThreadHandles[1]);
-
-	WSACleanup();
-
-	//SDL 자원해제
-	SDL_DestroyRenderer(GRenderer);
-	SDL_DestroyWindow(GWindow);
-	SDL_Quit();
-
-	return 0;
-
 }
